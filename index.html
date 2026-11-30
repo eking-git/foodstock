@@ -55,8 +55,10 @@ textarea{height:150px}
 .dot{display:inline-block;width:14px;height:14px;border-radius:50%;border:1px solid #555;margin-right:6px;vertical-align:middle}
 .sw{display:inline-block;width:34px;height:34px;border-radius:6px;border:2px solid #889;margin:3px 4px 3px 0;padding:0;font-size:16px;color:#444;vertical-align:middle}
 .sw.sel{border:4px solid #000}
-#bmodal{display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.6);z-index:40;overflow:auto;padding:12px}
-#bmodal .box2{background:#fff;max-width:480px;margin:20px auto;padding:14px;border-radius:6px}
+.pick{border:2px solid #889;border-radius:6px;padding:8px;margin:6px 0;background:#fff;font-size:14px}
+.pick.sel{border-color:#2e7d32;background:#e8f5e9}
+#bmodal,#umodal{display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.6);z-index:40;overflow:auto;padding:12px}
+#bmodal .box2,#umodal .box2{background:#fff;max-width:480px;margin:20px auto;padding:14px;border-radius:6px}
 </style>
 </head>
 <body>
@@ -204,6 +206,15 @@ textarea{height:150px}
   <button class="btn red" data-a="scanclose">Close</button>
   <div id="scanres"></div>
 </div>
+<div id="umodal"><div class="box2">
+  <h3 id="u-title" style="margin:0 0 6px">Use stock</h3>
+  <label>Quantity to use (<span id="u-unit"></span>)</label>
+  <input type="number" id="u-q" step="any" min="0" value="1">
+  <label>Take from which location / batch?</label>
+  <div id="u-list"></div>
+  <button class="btn" data-a="use-ok">Use</button>
+  <button class="btn gray" data-a="use-cancel">Cancel</button>
+</div></div>
 <div id="bmodal"><div class="box2">
   <h3 id="d-title" style="margin:0 0 6px">Add stock</h3>
   <div class="half"><label>Quantity (<span id="d-unit"></span>)</label><input type="number" id="d-q" step="any" min="0" value="1"></div>
@@ -448,6 +459,69 @@ textarea{height:150px}
     h += '<div class="hint">Color tag: ' + esc(colorName(cur)) + '</div>';
     $(tid + '-sw').innerHTML = h;
   }
+  /* ---------- use stock: choose which batch / location ---------- */
+  var useCb = null, useSel = '', useItem = null;
+  function usableCount(it) {
+    var i, n = 0;
+    for (i = 0; i < it.batches.length; i++) { if (!isExp(it.batches[i]) && it.batches[i].q > 0) { n++; } }
+    return n;
+  }
+  function useFromBatch(k, bid, amt) {
+    var it = data.items[k], i = findBatch(it, bid), t, used = 0, left = amt;
+    if (i >= 0 && !isExp(it.batches[i])) {
+      t = Math.min(it.batches[i].q, left);
+      it.batches[i].q = r2(it.batches[i].q - t); left = r2(left - t); used = t;
+      cleanBatches(it);
+      if (used > 0) { logUse(it, used); }
+    }
+    if (left > 0) { used = r2(used + useFifo(k, left)); }
+    return used;
+  }
+  function applyUse(k, bid, q, after) {
+    var it = data.items[k], where = '', i = bid ? findBatch(it, bid) : useFirstIdx(it);
+    if (i >= 0) { where = it.batches[i].loc || it.loc || ''; }
+    q = Math.min(q, usable(it));
+    if (q <= 0) { return; }
+    if (bid) { useFromBatch(k, bid, q); } else { useFifo(k, q); }
+    save(); renderAll();
+    if (after) { after(); }
+    toast('Used ' + fmt(q) + ' ' + it.unit + (where ? ' from ' + where : ''));
+  }
+  function useAction(k, q, after) {
+    var it = data.items[k], n = usableCount(it);
+    if (n < 1) { toast('No usable stock'); return; }
+    if (n === 1) { applyUse(k, '', q, after); return; }
+    openUse(it, q, function (v) { applyUse(k, v.bid, v.q, after); });
+  }
+  function renderUseList() {
+    var it = useItem, h = '', i, b, ufi = useFirstIdx(it), loc, tag = (data.settings.order === 'fefo') ? 'Expires first' : 'First in';
+    for (i = 0; i < it.batches.length; i++) {
+      b = it.batches[i];
+      if (isExp(b) || b.q <= 0) { continue; }
+      loc = b.loc || it.loc || 'No location set';
+      h += '<div class="pick' + (b.id === useSel ? ' sel' : '') + '" data-a="upick" data-b="' + b.id + '">' +
+        (i === ufi ? '<span class="badge b-ok">' + tag + '</span> ' : '') + dotHtml(b.color) + '<b>' + esc(loc) + '</b><br>' +
+        fmt(b.q) + ' ' + esc(it.unit) + ' available - ' + (b.exp ? 'expires ' + esc(b.exp) + ' (' + relText(daysLeft(b.exp)) + ')' : 'no expiry') +
+        (b.added ? ' - added ' + esc(b.added) : '') + '</div>';
+    }
+    $('u-list').innerHTML = h;
+  }
+  function openUse(it, q, cb) {
+    var ufi = useFirstIdx(it);
+    useCb = cb; useItem = it; useSel = ufi >= 0 ? it.batches[ufi].id : '';
+    $('u-title').innerHTML = esc('Use: ' + it.name); $('u-unit').innerHTML = esc(it.unit); $('u-q').value = q;
+    renderUseList();
+    $('umodal').style.display = 'block';
+    try { $('umodal').scrollTop = 0; } catch (e) {}
+  }
+  function closeUse() { $('umodal').style.display = 'none'; useCb = null; useItem = null; }
+  function useOk() {
+    var q = num($('u-q').value), cb = useCb, sel = useSel, tot = useItem ? usable(useItem) : 0;
+    if (q <= 0) { alert('Enter how many to use.'); return; }
+    if (q > tot) { alert('You only have ' + fmt(tot) + ' usable.'); return; }
+    closeUse(); if (cb) { cb({ bid: sel, q: q }); }
+  }
+
   var dlgCb = null, dlgZero = false;
   function openDlg(title, it, d, allowZero, cb) {
     dlgCb = cb; dlgZero = allowZero;
@@ -1079,11 +1153,12 @@ textarea{height:150px}
     var k, it, n, b, bi, q, e, nd, f, amt;
     if (a === 'minus') {
       k = find(id); if (k < 0) { return; }
-      var hint = nextHint(data.items[k]);
-      useFifo(k, 1); save(); renderAll();
-      if (hint) { toast('Take from: ' + hint); }
+      useAction(k, 1, null);
     }
     else if (a === 'dlg-save') { dlgSave(); }
+    else if (a === 'use-ok') { useOk(); }
+    else if (a === 'use-cancel') { closeUse(); }
+    else if (a === 'upick') { useSel = el.getAttribute('data-b'); renderUseList(); }
     else if (a === 'dlg-cancel') { closeDlg(); }
     else if (a === 'pickc') { $(el.getAttribute('data-t')).value = el.getAttribute('data-c'); renderSwatches(el.getAttribute('data-t')); }
     else if (a === 'addb') {
@@ -1094,12 +1169,8 @@ textarea{height:150px}
     }
     else if (a === 'used') {
       k = find(id); if (k < 0) { return; } it = data.items[k];
-      amt = prompt('How many ' + it.unit + ' of ' + it.name + ' did you use? (usable now: ' + fmt(usable(it)) + ')', '1');
-      if (amt === null) { return; }
-      amt = num(amt); if (amt <= 0) { return; }
-      var h2 = nextHint(it);
-      useFifo(k, Math.min(amt, usable(it)));
-      save(); renderAll(); toast(h2 ? 'Recorded. Take from: ' + h2 : 'Recorded');
+      if (usableCount(it) < 1) { toast('No usable stock'); return; }
+      openUse(it, 1, function (v) { applyUse(k, v.bid, v.q, null); });
     }
     else if (a === 'bedit') {
       k = find(id); if (k < 0) { return; } it = data.items[k];
@@ -1164,8 +1235,7 @@ textarea{height:150px}
     }
     else if (a === 'sc-minus') {
       k = find(id); if (k < 0) { return; }
-      var h3 = nextHint(data.items[k]);
-      useFifo(k, 1); save(); renderAll(); showResult(lastCode); toast(h3 ? 'Take from: ' + h3 : 'Updated');
+      useAction(k, 1, function () { showResult(lastCode); });
     }
     else if (a === 'sc-edit') { closeScanner(); handle('edit', id, el); }
     else if (a === 'sc-new') {
@@ -1263,6 +1333,7 @@ textarea{height:150px}
   $('app').onclick = delegate($('app'));
   $('scan').onclick = delegate($('scan'));
   $('bmodal').onclick = delegate($('bmodal'));
+  $('umodal').onclick = delegate($('umodal'));
   $('q').oninput = renderStock;
   $('q').onkeyup = renderStock;
   $('fcat').onchange = renderStock;
