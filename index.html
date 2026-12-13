@@ -120,6 +120,7 @@ textarea{height:150px}
     <input type="text" id="f-code" placeholder="Scan or type the number">
     <button class="btn blue" data-a="scanform">Scan barcode</button>
     <div class="hint">After scanning, the product name is filled in automatically when online. Next time you scan this code, the app finds your item instantly.</div>
+    <div class="hint" id="lookupstat" style="color:#1565c0"></div>
     <label>Category</label>
     <select id="f-cat"></select>
     <button class="btn gray" data-a="catgo" style="margin:6px 0 0;padding:8px 12px;font-size:14px">Add / edit categories</button>
@@ -757,7 +758,30 @@ textarea{height:150px}
     try { window.scrollTo(0, 0); } catch (e) {}
   }
 
+  var DRAFT_IDS = ['f-code', 'f-name', 'f-cat', 'f-unit', 'f-min', 'f-loc', 'f-qty', 'f-exp', 'f-added', 'f-bcolor'];
+  function saveDraft() {
+    if (editingId) { return; }
+    try {
+      var o = {}, i, v;
+      for (i = 0; i < DRAFT_IDS.length; i++) { v = $(DRAFT_IDS[i]).value; if (v !== '__new') { o[DRAFT_IDS[i]] = v; } }
+      localStorage.setItem('efs_draft', JSON.stringify(o));
+    } catch (e) {}
+  }
+  function clearDraft() { try { localStorage.removeItem('efs_draft'); } catch (e) {} }
+  function readDraft() { try { return JSON.parse(localStorage.getItem('efs_draft')); } catch (e) { return null; } }
+  function applyDraft(o) {
+    if (!o) { return; }
+    var i, id, el;
+    for (i = 0; i < DRAFT_IDS.length; i++) {
+      id = DRAFT_IDS[i]; el = $(id);
+      if (o[id] === undefined) { continue; }
+      if (el.tagName === 'SELECT') { setSel(el, o[id]); } else { el.value = o[id]; }
+    }
+    renderSwatches('f-bcolor'); saveDraft();
+  }
+
   function resetForm() {
+    clearDraft();
     editingId = null;
     $('ftitle').innerHTML = 'Add item';
     $('batchfields').style.display = 'block'; $('editnote').style.display = 'none';
@@ -1071,30 +1095,49 @@ textarea{height:150px}
     setStat('Starting camera...');
     startCamera();
   }
+  function pickName(j) {
+    var pr = j && j.product, name, brand, qty;
+    if (!pr) { return ''; }
+    name = String(pr.product_name || pr.product_name_en || pr.generic_name || pr.generic_name_en || '').replace(/^\s+|\s+$/g, '');
+    if (!name) { return ''; }
+    brand = pr.brands ? String(pr.brands).split(',')[0].replace(/^\s+|\s+$/g, '') : '';
+    qty = pr.quantity ? String(pr.quantity).replace(/^\s+|\s+$/g, '') : '';
+    if (brand && name.toLowerCase().indexOf(brand.toLowerCase()) < 0) { name = brand + ' ' + name; }
+    if (qty && name.toLowerCase().indexOf(qty.toLowerCase()) < 0) { name += ' ' + qty; }
+    return name;
+  }
+  /* cb(name, status) where status is 'found', 'notfound' or 'error' (could not connect) */
   function lookup(code, cb) {
-    var done = false, x;
-    function fin(n) { if (!done) { done = true; cb(n); } }
-    try {
-      x = new XMLHttpRequest();
-      x.open('GET', 'https://world.openfoodfacts.org/api/v2/product/' + encodeURIComponent(code) + '.json?fields=product_name,brands,quantity');
-      x.timeout = 8000;
-      x.onreadystatechange = function () {
-        if (x.readyState !== 4) { return; }
-        var n = '';
-        try {
-          var j = JSON.parse(x.responseText);
-          if (j && j.status === 1 && j.product && j.product.product_name) {
-            n = (j.product.brands ? String(j.product.brands).split(',')[0] + ' ' : '') + j.product.product_name;
-            if (j.product.quantity) { n += ' ' + j.product.quantity; }
-            n = n.replace(/^\s+|\s+$/g, '');
-          }
-        } catch (e) {}
-        fin(n);
-      };
-      x.ontimeout = function () { fin(''); };
-      x.onerror = function () { fin(''); };
-      x.send();
-    } catch (e2) { fin(''); }
+    var enc = encodeURIComponent(code), i = 0, errored = false;
+    var urls = [
+      'https://world.openfoodfacts.org/api/v2/product/' + enc + '.json?fields=product_name,product_name_en,generic_name,generic_name_en,brands,quantity',
+      'https://world.openfoodfacts.org/api/v0/product/' + enc + '.json'
+    ];
+    function one() {
+      if (i >= urls.length) { cb('', errored ? 'error' : 'notfound'); return; }
+      var x, done = false;
+      function fin(n, err) {
+        if (done) { return; }
+        done = true;
+        if (err) { errored = true; }
+        if (n) { cb(n, 'found'); } else { one(); }
+      }
+      try {
+        x = new XMLHttpRequest();
+        x.open('GET', urls[i++]);
+        x.timeout = 12000;
+        x.onreadystatechange = function () {
+          if (x.readyState !== 4) { return; }
+          var n = '';
+          try { n = pickName(JSON.parse(x.responseText)); } catch (e) {}
+          fin(n, x.status === 0);
+        };
+        x.ontimeout = function () { fin('', true); };
+        x.onerror = function () { fin('', true); };
+        x.send();
+      } catch (e2) { fin('', true); }
+    }
+    one();
   }
   function onCode(raw) {
     var code = String(raw || '').replace(/[^0-9A-Za-z\-]/g, '');
@@ -1104,14 +1147,26 @@ textarea{height:150px}
     if (scanMode === 'form') {
       closeScanner();
       $('f-code').value = code;
-      var d = findCode(code, editingId);
-      if (d >= 0) { alert('This barcode already belongs to "' + data.items[d].name + '". Saving will offer to add a new batch to it.'); }
-      if (!$('f-name').value) {
-        lookup(code, function (n) {
-          if (n && !$('f-name').value) { $('f-name').value = n; toast('Found: ' + n); }
-          else if (!n) { toast('Name not found online - type it once'); }
-        });
+      var d = findCode(code, editingId), ls = $('lookupstat');
+      saveDraft();
+      if (d >= 0) {
+        alert('This barcode already belongs to "' + data.items[d].name + '". Saving will offer to add a new batch to it.');
+        if (!$('f-name').value.replace(/^\s+|\s+$/g, '')) { $('f-name').value = data.items[d].name; saveDraft(); }
+        ls.innerHTML = 'Barcode already in your stock. Name kept.';
+        return;
       }
+      if ($('f-name').value.replace(/^\s+|\s+$/g, '')) { ls.innerHTML = 'Barcode saved. Your typed item name was kept.'; return; }
+      ls.innerHTML = 'Looking up the product name online...';
+      lookup(code, function (n, st) {
+        if (n) {
+          if (!$('f-name').value.replace(/^\s+|\s+$/g, '')) { $('f-name').value = n; saveDraft(); ls.innerHTML = 'Name found online: ' + esc(n) + '. Please check it.'; }
+          else { ls.innerHTML = 'Barcode saved. Your typed item name was kept.'; }
+        } else if (st === 'error') {
+          ls.innerHTML = 'Could not reach the online product database (no internet?). Please type the item name.';
+        } else {
+          ls.innerHTML = 'This barcode is not in the free online database. Type the item name once; the app remembers it for this barcode.';
+        }
+      });
       return;
     }
     showResult(code);
@@ -1131,10 +1186,11 @@ textarea{height:150px}
     }
     $('scanres').innerHTML = '<div class="sres">New barcode ' + esc(code) + '<br>Looking up product name...</div>';
     setStat('Not in your stock yet');
-    lookup(code, function (n) {
+    lookup(code, function (n, st) {
+      if (lastCode !== code) { return; }
       pendingName = n;
       $('scanres').innerHTML = '<div class="sres"><div class="meta">Barcode ' + esc(code) + '</div>' +
-        '<div class="nm">' + (n ? esc(n) : 'Name not found online') + '</div>' +
+        '<div class="nm">' + (n ? esc(n) : (st === 'error' ? 'Could not reach the online product database' : 'Name not found online - you can type it next')) + '</div>' +
         '<button class="btn" data-a="sc-new">Add as new item</button>' +
         '<button class="btn gray" data-a="sc-next">Scan next</button></div>';
     });
@@ -1160,7 +1216,7 @@ textarea{height:150px}
     else if (a === 'use-cancel') { closeUse(); }
     else if (a === 'upick') { useSel = el.getAttribute('data-b'); renderUseList(); }
     else if (a === 'dlg-cancel') { closeDlg(); }
-    else if (a === 'pickc') { $(el.getAttribute('data-t')).value = el.getAttribute('data-c'); renderSwatches(el.getAttribute('data-t')); }
+    else if (a === 'pickc') { $(el.getAttribute('data-t')).value = el.getAttribute('data-c'); renderSwatches(el.getAttribute('data-t')); if (el.getAttribute('data-t') === 'f-bcolor') { saveDraft(); } }
     else if (a === 'addb') {
       k = find(id); if (k < 0) { return; } it = data.items[k];
       openDlg('Add stock: ' + it.name, it, { q: 1 }, false, function (v) {
@@ -1216,7 +1272,7 @@ textarea{height:150px}
         save(); renderShop(); renderAll(); toast('Expired stock removed');
       }
     }
-    else if (a === 'tab') { if (el.getAttribute('data-t') === 'add' && !editingId) { resetForm(); } showTab(el.getAttribute('data-t')); }
+    else if (a === 'tab') { showTab(el.getAttribute('data-t')); }
     else if (a === 'save') { saveItem(); }
     else if (a === 'cancel') { resetForm(); showTab('stock'); }
     else if (a === 'usage') { renderUsage(); }
@@ -1241,6 +1297,7 @@ textarea{height:150px}
     else if (a === 'sc-new') {
       closeScanner(); resetForm();
       $('f-code').value = lastCode; $('f-name').value = pendingName || '';
+      saveDraft();
       showTab('add');
     }
     else if (a === 'catgo') { showTab('backup'); try { $('cat-h').scrollIntoView(); } catch (e8) {} }
@@ -1363,7 +1420,11 @@ textarea{height:150px}
     r.readAsText(f);
   };
 
-  load(); fillSelects(); loadSort(); resetForm(); renderAll();
+  load(); fillSelects(); loadSort();
+  var draft0 = readDraft();
+  resetForm(); applyDraft(draft0); renderAll();
+  $('tab-add').oninput = saveDraft;
+  $('tab-add').onchange = saveDraft;
   mirror(); checkNotify(); registerPeriodic();
   try {
     document.addEventListener('visibilitychange', function () { if (!document.hidden) { renderAll(); checkNotify(); } }, false);
